@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# txt2pdf - Convert piped text or Markdown to a beautiful PDF via Typst + Pandoc
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+
+usage() {
+  cat >&2 <<EOF
+Usage: <text> | $SCRIPT_NAME [OPTIONS] [OUTPUT.pdf]
+
+Convert piped plain text or Markdown to a beautiful PDF.
+
+Options:
+  -t TITLE    Document title
+  -a AUTHOR   Author name
+  -d DATE     Date (default: today)
+  -f FORMAT   Input format: markdown (default) or plain
+  -F FONT     Body font (default: "Libertinus Serif")
+  -s SIZE     Font size in pt (default: 11)
+  -h          Show this help
+
+Arguments:
+  OUTPUT.pdf  Output path (default: output.pdf)
+
+Examples:
+  echo "# Hello World\n\nSome text." | $SCRIPT_NAME hello.pdf
+  cat notes.md | $SCRIPT_NAME -t "Meeting Notes" -a "Alice" notes.pdf
+  cat essay.txt | $SCRIPT_NAME -f plain -t "Essay" essay.pdf
+EOF
+  exit 1
+}
+
+TITLE=""
+AUTHOR=""
+DATE_STR=""
+FORMAT="markdown"
+FONT="Libertinus Serif"
+FONT_SIZE=11
+OUTPUT="output.pdf"
+
+while getopts "t:a:d:f:F:s:h" opt; do
+  case "$opt" in
+    t) TITLE="$OPTARG" ;;
+    a) AUTHOR="$OPTARG" ;;
+    d) DATE_STR="$OPTARG" ;;
+    f) FORMAT="$OPTARG" ;;
+    F) FONT="$OPTARG" ;;
+    s) FONT_SIZE="$OPTARG" ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND-1))
+[[ $# -gt 0 ]] && OUTPUT="$1"
+
+# Make output path absolute
+[[ "$OUTPUT" != /* ]] && OUTPUT="$(pwd)/$OUTPUT"
+
+# Default date
+[[ -z "$DATE_STR" ]] && DATE_STR=$(date "+%B %-d, %Y")
+
+# Read stdin (only if data is available — don't block waiting for a terminal)
+if [[ -t 0 ]]; then
+  usage
+fi
+INPUT=$(cat)
+if [[ -z "$INPUT" ]]; then
+  usage
+fi
+
+# Escape a value for use inside a Typst string literal ("...")
+typst_str() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# Convert input → Typst markup
+if [[ "$FORMAT" == "plain" ]]; then
+  # Escape Typst markup characters so plain text is rendered literally
+  printf '%s\n' "$INPUT" \
+    | sed 's/\\/\\\\/g; s/#/\\#/g; s/@/\\@/g; s/\$/\\$/g; s/_/\\_/g; s/\*/\\*/g; s/`/\\`/g; s/~/\\~/g; s/</\\</g; s/\[/\\[/g; s/\]/\\]/g' \
+    > "$WORK/body.typ"
+else
+  printf '%s\n' "$INPUT" | pandoc \
+    --from="$FORMAT" \
+    --to=typst \
+    --wrap=none \
+    -o "$WORK/body.typ"
+fi
+
+# Write the main Typst document
+# (heredoc with variable expansion: $FONT, $FONT_SIZE are expanded; Typst code is unaffected)
+cat > "$WORK/doc.typ" << TYPST_END
+#set page(
+  paper: "us-letter",
+  margin: (x: 1.25in, top: 1.1in, bottom: 1in),
+  footer: context {
+    set text(size: 9pt, fill: luma(160))
+    align(center, counter(page).display("1"))
+  },
+)
+
+#set text(
+  font: ("$(typst_str "$FONT")", "New Computer Modern"),
+  size: ${FONT_SIZE}pt,
+  lang: "en",
+  hyphenate: true,
+)
+
+#set par(
+  justify: true,
+  leading: 0.72em,
+  spacing: 1.4em,
+)
+
+#show heading.where(level: 1): it => {
+  set text(size: 1.45em, weight: "bold")
+  block(above: 1.8em, below: 0.7em, it.body)
+}
+
+#show heading.where(level: 2): it => {
+  set text(size: 1.2em, weight: "bold")
+  block(above: 1.4em, below: 0.55em, it.body)
+}
+
+#show heading.where(level: 3): it => {
+  set text(size: 1em, weight: "bold", style: "italic")
+  block(above: 1.2em, below: 0.4em, it.body)
+}
+
+#show raw: it => {
+  if it.block {
+    block(
+      fill: luma(245),
+      inset: (x: 0.9em, y: 0.75em),
+      radius: 3pt,
+      width: 100%,
+      above: 1em,
+      below: 1em,
+      text(font: ("DejaVu Sans Mono", "Courier New"), size: 0.88em, it),
+    )
+  } else {
+    text(font: ("DejaVu Sans Mono", "Courier New"), size: 0.9em, it)
+  }
+}
+
+TYPST_END
+
+# Append title block if any metadata is provided
+if [[ -n "$TITLE" || -n "$AUTHOR" || -n "$DATE_STR" ]]; then
+  {
+    printf '#align(center)[\n'
+    printf '  #v(0.5in)\n'
+    if [[ -n "$TITLE" ]]; then
+      printf '  #text(size: 2em, weight: "bold", "%s")\n' "$(typst_str "$TITLE")"
+    fi
+    if [[ -n "$AUTHOR" ]]; then
+      printf '  #v(0.5em)\n'
+      printf '  #text(size: 1.15em, style: "italic", "%s")\n' "$(typst_str "$AUTHOR")"
+    fi
+    if [[ -n "$DATE_STR" ]]; then
+      printf '  #v(0.25em)\n'
+      printf '  #text(size: 0.9em, fill: luma(110), "%s")\n' "$(typst_str "$DATE_STR")"
+    fi
+    printf '  #v(0.5in)\n'
+    printf ']\n\n'
+  } >> "$WORK/doc.typ"
+fi
+
+# Append the pandoc-generated body
+cat "$WORK/body.typ" >> "$WORK/doc.typ"
+
+# Compile
+if ! typst compile --root "$WORK" "$WORK/doc.typ" "$OUTPUT"; then
+  printf '%s: compilation failed\n' "$SCRIPT_NAME" >&2
+  exit 1
+fi
+
+printf '✓  %s\n' "$OUTPUT" >&2

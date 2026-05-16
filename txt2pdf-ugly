@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# txt2pdf - Convert piped text or Markdown to a beautiful PDF via Typst + Pandoc
+
+
+# ┌──────┬──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+# │ Flag │ Effect                                                                                                           │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -2   │ Two-column layout                                                                                                │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -b   │ Baseline grid — tighter leading (0.8em), paragraph spacing at 2× leading, heading gaps snapped to grid multiples │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -i   │ Book-style first-line indent, zero paragraph spacing (-b leading is preserved if both set)                       │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -P   │ Palatino font (shortcut for -F Palatino)                                                                         │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -O   │ Optical margin alignment — punctuation overhangs the margin slightly                                             │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -c   │ Small caps headings — weight: regular, positive letter-spacing, smallcaps() transform                            │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -D   │ Drop cap on the first paragraph (3-line floating initial)                                                        │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -k   │ Tighter tracking on headings (-0.03em); combines gracefully with -c                                              │
+# ├──────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ -q   │ Pull quotes — > text in Markdown renders as a centered, ruled, italic block                                      │
+# └──────┴──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+
+usage() {
+  cat >&2 <<EOF
+Usage: <text> | $SCRIPT_NAME [OPTIONS] [OUTPUT.pdf]
+
+Convert piped plain text or Markdown to a beautiful PDF.
+
+Layout:
+  -2          Two-column layout
+  -b          Baseline grid (consistent vertical rhythm)
+  -i          First-line indent, book style (no paragraph spacing)
+  -O          Optical margin alignment (punctuation overhang)
+  -q          Pull quote styling for block quotes (> in Markdown)
+
+Typography:
+  -P          Palatino font
+  -c          Small caps headings
+  -D          Drop cap on first paragraph
+  -k          Tighter tracking on headings
+
+Document:
+  -t TITLE    Document title
+  -a AUTHOR   Author name
+  -d DATE     Date (default: today)
+  -f FORMAT   Input format: markdown (default) or plain
+  -F FONT     Body font (default: "Libertinus Serif")
+  -s SIZE     Font size in pt (default: 11)
+  -h          Show this help
+
+Arguments:
+  OUTPUT.pdf  Output path (default: output.pdf)
+
+Examples:
+  cat essay.md  | $SCRIPT_NAME -t "Essay" -a "Alice" essay.pdf
+  cat notes.md  | $SCRIPT_NAME -ciP -t "Notes" notes.pdf
+  cat article.md | $SCRIPT_NAME -2bq -t "Article" article.pdf
+EOF
+  exit 1
+}
+
+# Defaults
+TITLE=""
+AUTHOR=""
+DATE_STR=""
+FORMAT="markdown"
+FONT="Libertinus Serif"
+FONT_SIZE=11
+OUTPUT="output.pdf"
+TWO_COL=false
+BASELINE=false
+INDENT=false
+OVERHANG=false
+SMALL_CAPS=false
+DROP_CAPS=false
+TIGHT_TRACK=false
+PULL_QUOTES=false
+
+while getopts "t:a:d:f:F:s:2biPOcDkqh" opt; do
+  case "$opt" in
+    t) TITLE="$OPTARG" ;;
+    a) AUTHOR="$OPTARG" ;;
+    d) DATE_STR="$OPTARG" ;;
+    f) FORMAT="$OPTARG" ;;
+    F) FONT="$OPTARG" ;;
+    s) FONT_SIZE="$OPTARG" ;;
+    2) TWO_COL=true ;;
+    b) BASELINE=true ;;
+    i) INDENT=true ;;
+    P) FONT="Palatino" ;;
+    O) OVERHANG=true ;;
+    c) SMALL_CAPS=true ;;
+    D) DROP_CAPS=true ;;
+    k) TIGHT_TRACK=true ;;
+    q) PULL_QUOTES=true ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND-1))
+[[ $# -gt 0 ]] && OUTPUT="$1"
+
+# Make output path absolute
+[[ "$OUTPUT" != /* ]] && OUTPUT="$(pwd)/$OUTPUT"
+
+# Default date
+[[ -z "$DATE_STR" ]] && DATE_STR=$(date "+%B %-d, %Y")
+
+# Read stdin — print help if stdin is a terminal (no piped input)
+if [[ -t 0 ]]; then usage; fi
+INPUT=$(cat)
+if [[ -z "$INPUT" ]]; then usage; fi
+
+# Escape a value for use inside a Typst string literal ("...")
+typst_str() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# ── Convert input → Typst markup ────────────────────────────────────────────
+if [[ "$FORMAT" == "plain" ]]; then
+  printf '%s\n' "$INPUT" \
+    | sed 's/\\/\\\\/g; s/#/\\#/g; s/@/\\@/g; s/\$/\\$/g; s/_/\\_/g; s/\*/\\*/g; s/`/\\`/g; s/~/\\~/g; s/</\\</g; s/\[/\\[/g; s/\]/\\]/g' \
+    > "$WORK/body.typ"
+else
+  printf '%s\n' "$INPUT" | pandoc \
+    --from="$FORMAT" \
+    --to=typst \
+    --wrap=none \
+    -o "$WORK/body.typ"
+fi
+
+# ── Pre-compute template variables ──────────────────────────────────────────
+
+# Paragraph spacing: -i (indent) takes priority over -b (baseline)
+if $INDENT; then
+  PAR_LEADING="0.72em"; PAR_SPACING="0pt"
+  PAR_INDENT='  first-line-indent: (amount: 1.5em, all: false),'
+elif $BASELINE; then
+  PAR_LEADING="0.8em";  PAR_SPACING="1.6em"; PAR_INDENT=""
+else
+  PAR_LEADING="0.72em"; PAR_SPACING="1.4em"; PAR_INDENT=""
+fi
+
+# Heading spacing: -b (baseline) uses larger multiples of the grid unit
+if $BASELINE; then
+  H1_ABOVE="3.2em"; H1_BELOW="1.6em"
+  H2_ABOVE="2.4em"; H2_BELOW="0.8em"
+  H3_ABOVE="1.6em"; H3_BELOW="0.8em"
+else
+  H1_ABOVE="1.8em"; H1_BELOW="0.7em"
+  H2_ABOVE="1.4em"; H2_BELOW="0.55em"
+  H3_ABOVE="1.2em"; H3_BELOW="0.4em"
+fi
+
+# Heading tracking: small caps need positive tracking; tight-track uses negative
+if   $SMALL_CAPS && $TIGHT_TRACK; then H_TRACK=', tracking: 0.05em'   # compromise
+elif $SMALL_CAPS;                 then H_TRACK=', tracking: 0.08em'   # open up small caps
+elif $TIGHT_TRACK;                then H_TRACK=', tracking: -0.03em'  # tighten bold
+else                                   H_TRACK=''
+fi
+
+# Heading weight, body transform, and h3 style
+if $SMALL_CAPS; then
+  H_WEIGHT='"regular"'
+  H_BODY='smallcaps(it.body)'
+  H3_STYLE=''           # small caps already implies distinction; drop italic
+else
+  H_WEIGHT='"bold"'
+  H_BODY='it.body'
+  H3_STYLE=', style: "italic"'
+fi
+
+# ── Build Typst document ─────────────────────────────────────────────────────
+{
+  # Page setup
+  printf '#set page(\n'
+  printf '  paper: "us-letter",\n'
+  printf '  margin: (x: 1.25in, top: 1.1in, bottom: 1in),\n'
+  if $TWO_COL; then printf '  columns: 2,\n'; fi
+  printf '  footer: context {\n'
+  printf '    set text(size: 9pt, fill: luma(160))\n'
+  printf '    align(center, counter(page).display("1"))\n'
+  printf '  },\n'
+  printf ')\n\n'
+
+  # Text setup
+  printf '#set text(\n'
+  printf '  font: ("%s", "New Computer Modern"),\n' "$(typst_str "$FONT")"
+  printf '  size: %spt,\n' "$FONT_SIZE"
+  printf '  lang: "en",\n'
+  printf '  hyphenate: true,\n'
+  if $OVERHANG; then printf '  overhang: true,\n'; fi
+  printf ')\n\n'
+
+  # Paragraph setup
+  printf '#set par(\n'
+  printf '  justify: true,\n'
+  printf '  leading: %s,\n' "$PAR_LEADING"
+  printf '  spacing: %s,\n' "$PAR_SPACING"
+  if [[ -n "$PAR_INDENT" ]]; then printf '%s\n' "$PAR_INDENT"; fi
+  printf ')\n\n'
+
+  # Heading show rules
+  printf '#show heading.where(level: 1): it => {\n'
+  printf '  set text(size: 1.45em, weight: %s%s)\n' "$H_WEIGHT" "$H_TRACK"
+  printf '  block(above: %s, below: %s, %s)\n' "$H1_ABOVE" "$H1_BELOW" "$H_BODY"
+  printf '}\n\n'
+
+  printf '#show heading.where(level: 2): it => {\n'
+  printf '  set text(size: 1.2em, weight: %s%s)\n' "$H_WEIGHT" "$H_TRACK"
+  printf '  block(above: %s, below: %s, %s)\n' "$H2_ABOVE" "$H2_BELOW" "$H_BODY"
+  printf '}\n\n'
+
+  printf '#show heading.where(level: 3): it => {\n'
+  printf '  set text(size: 1em, weight: %s%s%s)\n' "$H_WEIGHT" "$H3_STYLE" "$H_TRACK"
+  printf '  block(above: %s, below: %s, %s)\n' "$H3_ABOVE" "$H3_BELOW" "$H_BODY"
+  printf '}\n\n'
+
+  # Code / raw blocks
+  printf '#show raw: it => {\n'
+  printf '  if it.block {\n'
+  printf '    block(\n'
+  printf '      fill: luma(245),\n'
+  printf '      inset: (x: 0.9em, y: 0.75em),\n'
+  printf '      radius: 3pt,\n'
+  printf '      width: 100%%,\n'
+  printf '      above: 1em,\n'
+  printf '      below: 1em,\n'
+  printf '      text(font: ("DejaVu Sans Mono", "Courier New"), size: 0.88em, it),\n'
+  printf '    )\n'
+  printf '  } else {\n'
+  printf '    text(font: ("DejaVu Sans Mono", "Courier New"), size: 0.9em, it)\n'
+  printf '  }\n'
+  printf '}\n\n'
+
+  # Drop cap macro (only emitted when -D is active)
+  if $DROP_CAPS; then
+    printf '#let _dropcap(letter, body) = {\n'
+    printf '  box(\n'
+    printf '    height: 2.8em,\n'
+    printf '    baseline: 1.8em,\n'
+    printf '    align(bottom, text(size: 4em, weight: "bold", letter))\n'
+    printf '  )\n'
+    printf '  h(4pt)\n'
+    printf '  body\n'
+    printf '}\n\n'
+  fi
+
+  # Pull quote show rule for > blockquotes
+  if $PULL_QUOTES; then
+    printf '#show quote.where(block: true): it => {\n'
+    printf '  v(1.5em)\n'
+    printf '  align(center,\n'
+    printf '    block(\n'
+    printf '      width: 72%%,\n'
+    printf '      inset: (y: 0.9em),\n'
+    printf '      stroke: (top: 0.5pt + luma(170), bottom: 0.5pt + luma(170)),\n'
+    printf '      {\n'
+    printf '        set text(size: 1.2em, style: "italic", fill: luma(50))\n'
+    printf '        [\\u{201C}]\n'
+    printf '        it.body\n'
+    printf '        [\\u{201D}]\n'
+    printf '      }\n'
+    printf '    )\n'
+    printf '  )\n'
+    printf '  v(1.5em)\n'
+    printf '}\n\n'
+  fi
+
+} > "$WORK/doc.typ"
+
+# ── Title block ──────────────────────────────────────────────────────────────
+if [[ -n "$TITLE" || -n "$AUTHOR" || -n "$DATE_STR" ]]; then
+  {
+    printf '#align(center)[\n'
+    printf '  #v(0.5in)\n'
+    if [[ -n "$TITLE" ]]; then
+      printf '  #text(size: 2em, weight: "bold", "%s")\n' "$(typst_str "$TITLE")"
+    fi
+    if [[ -n "$AUTHOR" ]]; then
+      printf '  #v(0.5em)\n'
+      printf '  #text(size: 1.15em, style: "italic", "%s")\n' "$(typst_str "$AUTHOR")"
+    fi
+    if [[ -n "$DATE_STR" ]]; then
+      printf '  #v(0.25em)\n'
+      printf '  #text(size: 0.9em, fill: luma(110), "%s")\n' "$(typst_str "$DATE_STR")"
+    fi
+    printf '  #v(0.5in)\n'
+    printf ']\n\n'
+  } >> "$WORK/doc.typ"
+fi
+
+# ── Drop cap: inject into first paragraph of body ───────────────────────────
+# With --wrap=none each paragraph is a single line, so we target the first
+# non-heading, non-directive line that starts with a plain letter.
+if $DROP_CAPS; then
+  awk '
+    !done && /^[A-Za-z]/ {
+      first = substr($0, 1, 1)
+      rest  = substr($0, 2)
+      print "#_dropcap(\"" first "\")[" rest "]"
+      done = 1
+      next
+    }
+    { print }
+  ' "$WORK/body.typ" > "$WORK/body_dc.typ" \
+    && mv "$WORK/body_dc.typ" "$WORK/body.typ"
+fi
+
+# ── Append body and compile ──────────────────────────────────────────────────
+cat "$WORK/body.typ" >> "$WORK/doc.typ"
+
+if ! typst compile --root "$WORK" "$WORK/doc.typ" "$OUTPUT"; then
+  printf '%s: compilation failed\n' "$SCRIPT_NAME" >&2
+  exit 1
+fi
+
+printf '✓  %s\n' "$OUTPUT" >&2
